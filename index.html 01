@@ -1,0 +1,240 @@
+from datetime import datetime
+import http.server
+import json
+import socketserver
+import ssl
+import threading
+import urllib.request
+import webbrowser
+
+STOCKS = [
+    ("AAPL	", "Apple Inc.", "$"),
+    ("NVDA", "NVIDIA Corp.", "$"),
+    ("TSLA", "Tesla Inc.", "$"),
+    ("PTT.BK", "บมจ. ปตท.", "฿"),
+    ("AOT.BK", "บมจ. ท่าอากาศยานไทย", "฿"),
+    ("CPALL.BK", "บมจ. ซีพี ออลล์", "฿"),
+]
+SSL_CTX = ssl._create_unverified_context()
+PORT = 8080
+
+
+def fetch_stock_json(sym, rng):
+  iv = "1h" if rng in ("5d", "1mo") else "1d"
+  for try_iv in [iv, "1d"] if iv != "1d" else ["1d"]:
+    try:
+      url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={try_iv}"
+      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+      with urllib.request.urlopen(req, timeout=8, context=SSL_CTX) as res:
+        j = json.loads(res.read().decode())["chart"]["result"][0]
+      ts = j.get("timestamp", [])
+      cl = j["indicators"]["quote"][0].get("close", [])
+      fmt = "%d/%m %H:%M" if try_iv == "1h" else "%d/%m/%y"
+      pts = [
+          {"t": datetime.fromtimestamp(t).strftime(fmt), "p": round(p, 2)}
+          for t, p in zip(ts, cl)
+          if p is not None
+      ]
+      if len(pts) >= 2:
+        return pts
+    except Exception:
+      continue
+  return []
+
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>My Stock Dashboard - เว็บวิเคราะห์หุ้นส่วนตัว</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+  * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, sans-serif; }
+  body { margin: 0; background: #0f172a; color: #f8fafc; }
+  header { background: #1e293b; padding: 16px 24px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #334155; }
+  .brand { font-size: 20px; font-weight: bold; color: #38bdf8; }
+  .sub { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { border: none; padding: 8px 14px; border-radius: 8px; font-weight: bold; cursor: pointer; background: #334155; color: #f8fafc; transition: 0.2s; }
+  button:hover { background: #475569; }
+  button.active-range { background: #0284c7; }
+  button.active-mode { background: #10b981; }
+  .container { max-width: 1280px; margin: 20px auto; padding: 0 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; }
+  .card-top { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px; }
+  .sym { font-size: 18px; font-weight: bold; }
+  .name { font-size: 12px; color: #94a3b8; }
+  .price { font-size: 18px; font-weight: bold; text-align: right; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: bold; margin-top: 4px; }
+  .up { background: rgba(22, 163, 74, 0.2); color: #4ade80; }
+  .down { background: rgba(220, 38, 38, 0.2); color: #f87171; }
+  .compare-box { display: grid; grid-template-columns: 3fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .compare-box { grid-template-columns: 1fr; } }
+  .rank-item { display: flex; justify-content: space-between; padding: 10px; background: #0f172a; border-radius: 8px; margin-bottom: 8px; font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <div class="brand">📈 MY STOCK DASHBOARD</div>
+    <div class="sub" id="status">กำลังดึงข้อมูลตลาดหุ้นทั่วโลก...</div>
+  </div>
+  <div class="controls">
+    <button onclick="setRange('5d')" id="r-5d" class="active-range">5 วัน</button>
+    <button onclick="setRange('1mo')" id="r-1mo">1 เดือน</button>
+    <button onclick="setRange('3mo')" id="r-3mo">3 เดือน</button>
+    <button onclick="setRange('1y')" id="r-1y">1 ปี</button>
+    <button onclick="setRange('5y')" id="r-5y">5 ปี</button>
+    <span style="width:10px"></span>
+    <button onclick="setMode('grid')" id="m-grid" class="active-mode">🗂️ แบบที่ 1: แยกกราฟ</button>
+    <button onclick="setMode('cmp')" id="m-cmp">📊 แบบที่ 2: เปรียบเทียบ (%)</button>
+  </div>
+</header>
+<div class="container" id="app"></div>
+
+<script>
+const COLORS = ['#f43f5e', '#10b981', '#3b82f6', '#f59e0b', '#a855f7', '#06b6d4'];
+let currentRange = '5d';
+let currentMode = 'grid';
+let stockData = [];
+let charts = [];
+
+async function loadData() {
+  document.getElementById('status').innerText = `กำลังโหลดข้อมูล (${currentRange})...`;
+  const res = await fetch(`/api/stocks?range=${currentRange}`);
+  stockData = await res.json();
+  const now = new Date().toLocaleTimeString('th-TH');
+  document.getElementById('status').innerText = `อัปเดตล่าสุด: ${now} (รีเฟรชอัตโนมัติทุก 1 วัน)`;
+  render();
+}
+
+function setRange(r) {
+  currentRange = r;
+  document.querySelectorAll('[id^="r-"]').forEach(b => b.classList.remove('active-range'));
+  document.getElementById('r-' + r).classList.add('active-range');
+  loadData();
+}
+
+function setMode(m) {
+  currentMode = m;
+  document.querySelectorAll('[id^="m-"]').forEach(b => b.classList.remove('active-mode'));
+  document.getElementById('m-' + m).classList.add('active-mode');
+  render();
+}
+
+function render() {
+  charts.forEach(c => c.destroy());
+  charts = [];
+  const app = document.getElementById('app');
+
+  if (currentMode === 'grid') {
+    app.innerHTML = `<div class="grid">${stockData.map((s, idx) => {
+      if (s.data.length < 2) return `<div class="card"><b>${s.sym}</b>: ไม่มีข้อมูล</div>`;
+      const first = s.data[0].p, last = s.data[s.data.length - 1].p;
+      const pct = ((last - first) / first * 100).toFixed(2);
+      const isUp = pct >= 0;
+      return `
+        <div class="card">
+          <div class="card-top">
+            <div><div class="sym">${s.sym}</div><div class="name">${s.name}</div></div>
+            <div class="price">${s.cur}${last.toLocaleString()}<br>
+              <span class="badge ${isUp ? 'up' : 'down'}">${isUp ? '▲' : '▼'} ${Math.abs(pct)}%</span>
+            </div>
+          </div>
+          <canvas id="chart-${idx}" height="150"></canvas>
+        </div>`;
+    }).join('')}</div>`;
+
+    stockData.forEach((s, idx) => {
+      if (s.data.length < 2) return;
+      const isUp = s.data[s.data.length - 1].p >= s.data[0].p;
+      const color = isUp ? '#4ade80' : '#f87171';
+      const ctx = document.getElementById(`chart-${idx}`).getContext('2d');
+      charts.push(new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: s.data.map(d => d.t),
+          datasets: [{ data: s.data.map(d => d.p), borderColor: color, backgroundColor: isUp ? 'rgba(74,222,128,0.12)' : 'rgba(248,113,113,0.12)', fill: true, tension: 0.25, pointRadius: 0, pointHoverRadius: 5, borderWidth: 2 }]
+        },
+        options: { plugins: { legend: { display: false } }, interaction: { mode: 'index', intersect: false }, scales: { x: { ticks: { color: '#64748b', maxTicksLimit: 5 }, grid: { display: false } }, y: { ticks: { color: '#94a3b8' }, grid: { color: '#334155' } } } }
+      }));
+    });
+  } else {
+    const valid = stockData.filter(s => s.data.length >= 2).map((s, i) => {
+      const base = s.data[0].p;
+      const pcts = s.data.map(d => +((d.p - base) / base * 100).toFixed(2));
+      return { ...s, pcts, finalPct: pcts[pcts.length - 1], color: COLORS[i % COLORS.length] };
+    });
+    const ranked = [...valid].sort((a, b) => b.finalPct - a.finalPct);
+
+    app.innerHTML = `
+      <div class="compare-box">
+        <div class="card"><canvas id="cmp-chart" height="140"></canvas></div>
+        <div class="card">
+          <h3 style="margin-top:0">🏆 อันดับผลตอบแทน (%)</h3>
+          ${ranked.map((s, i) => `
+            <div class="rank-item">
+              <span><b style="color:${s.color}">●</b> #${i+1} <b>${s.sym}</b></span>
+              <span style="color:${s.finalPct >= 0 ? '#4ade80' : '#f87171'}; font-weight:bold">${s.finalPct >= 0 ? '+' : ''}${s.finalPct}%</span>
+            </div>`).join('')}
+        </div>
+      </div>`;
+
+    const ctx = document.getElementById('cmp-chart').getContext('2d');
+    charts.push(new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: valid[0] ? valid[0].data.map(d => d.t) : [],
+        datasets: valid.map(s => ({ label: s.sym, data: s.pcts, borderColor: s.color, tension: 0.25, pointRadius: 0, pointHoverRadius: 5, borderWidth: 2.5 }))
+      },
+      options: { interaction: { mode: 'index', intersect: false }, plugins: { legend: { labels: { color: '#f8fafc' } } }, scales: { x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 }, grid: { color: '#334155' } }, y: { ticks: { color: '#94a3b8', callback: v => v + '%' }, grid: { color: '#334155' } } } }
+    }));
+  }
+}
+
+loadData();
+setInterval(loadData, 86400 * 1000); // รีเฟรชอัตโนมัติทุก 1 วัน
+</script>
+</body>
+</html>
+"""
+
+
+class StockWebHandler(http.server.BaseHTTPRequestHandler):
+
+  def do_GET(self):
+    if self.path.startswith("/api/stocks"):
+      rng = "5d"
+      if "range=" in self.path:
+        rng = self.path.split("range=")[1].split("&")[0]
+      result = []
+      for sym, name, cur in STOCKS:
+        result.append(
+            {"sym": sym, "name": name, "cur": cur, "data": fetch_stock_json(sym, rng)}
+        )
+      self.send_response(200)
+      self.send_header("Content-type", "application/json; charset=utf-8")
+      self.end_headers()
+      self.wfile.write(json.dumps(result).encode("utf-8"))
+    else:
+      self.send_response(200)
+      self.send_header("Content-type", "text/html; charset=utf-8")
+      self.end_headers()
+      self.wfile.write(HTML_PAGE.encode("utf-8"))
+
+  def log_message(self, format, *args):
+    pass  # ปิดข้อความรกในช่อง Shell
+
+
+def start_server():
+  with socketserver.TCPServer(("", PORT), StockWebHandler) as httpd:
+    print(f"✅ เปิดเว็บสำเร็จ! เข้าใช้งานได้ที่: http://localhost:{PORT}")
+    httpd.serve_forever()
+
+
+threading.Thread(target=start_server, daemon=True).start()
+webbrowser.open(f"http://localhost:{PORT}")
+input("กด Enter ในช่องนี้หากต้องการปิดเว็บเซิร์ฟเวอร์...\n")
+
